@@ -25,6 +25,25 @@ SECRET_KEY = re.compile(
 )
 
 
+def _strip_comment(line):
+    """Drop a YAML trailing comment (` #...`) outside quotes.
+
+    Without this, `web: # main` is not recognised as a service name and
+    the whole service is silently skipped, and `privileged: true # tun`
+    does not compare equal to "true".
+    """
+    quote = None
+    for i, ch in enumerate(line):
+        if quote:
+            if ch == quote:
+                quote = None
+        elif ch in "\"'":
+            quote = ch
+        elif ch == "#" and i > 0 and line[i - 1] in " \t":
+            return line[:i].rstrip()
+    return line
+
+
 def _strip_quotes(value):
     value = value.strip().strip(",")
     if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
@@ -60,29 +79,66 @@ def _secret_value_is_hardcoded(value):
 
 
 def analyze_compose(text):
-    """Return a list of (severity, code, message) findings."""
+    """Return a list of (severity, code, message) findings.
+
+    Indentation is inferred from the file (2-space, 4-space, ...),
+    so a differently indented compose file is checked the same way
+    instead of silently passing.
+    """
     findings = []
     in_services = False
     current_service = None
     service_has_restart = True
-    section = None  # "ports" or "environment" within a service
+    service_indent = None  # indent of service names under `services:`
+    key_indent = None      # indent of keys inside the current service
+    section = None         # "ports" or "environment" within a service
+    long_port = None       # dict for a long-syntax ports entry
+
+    def flag_port():
+        findings.append(
+            ("WARN", "CG004",
+             "service '%s' exposes a port on all interfaces"
+             % current_service)
+        )
+
+    def flush_long_port():
+        nonlocal long_port
+        if long_port is not None and "published" in long_port:
+            host = _strip_quotes(long_port.get("host_ip", ""))
+            if host in ("", "0.0.0.0", "::", "[::]"):
+                flag_port()
+        long_port = None
 
     def close_service():
+        flush_long_port()
         if current_service is not None and not service_has_restart:
             findings.append(
                 ("INFO", "CG005",
                  "service '%s' has no restart policy" % current_service)
             )
 
+    def check_secret(item):
+        if "=" in item:
+            key, _, value = item.partition("=")
+        else:
+            key, _, value = item.partition(":")
+        if SECRET_KEY.search(key.strip()) and _secret_value_is_hardcoded(value):
+            findings.append(
+                ("HIGH", "CG006",
+                 "service '%s' may hardcode secret '%s'; use ${VAR}"
+                 % (current_service, key.strip()))
+            )
+
     for raw in text.splitlines():
         if not raw.strip() or raw.lstrip().startswith("#"):
             continue
         indent = len(raw) - len(raw.lstrip(" "))
-        line = raw.strip()
+        line = _strip_comment(raw.strip())
 
         if indent == 0:
             close_service()
             current_service = None
+            service_indent = key_indent = None
             section = None
             key = line.split(":", 1)[0]
             in_services = key == "services"
@@ -96,17 +152,23 @@ def analyze_compose(text):
         if not in_services:
             continue
 
-        if indent == 2 and line.endswith(":"):
+        if service_indent is None:
+            service_indent = indent
+        if indent == service_indent and line.endswith(":"):
             close_service()
             current_service = line[:-1].strip("\"'")
             service_has_restart = False
+            key_indent = None
             section = None
             continue
 
-        if current_service is None:
+        if current_service is None or indent <= service_indent:
             continue
+        if key_indent is None:
+            key_indent = indent
 
-        if indent == 4:
+        if indent == key_indent:
+            flush_long_port()
             key, _, value = line.partition(":")
             key = key.strip()
             section = key if key in ("ports", "environment") else None
@@ -122,33 +184,40 @@ def analyze_compose(text):
                     ("HIGH", "CG003",
                      "service '%s' runs privileged" % current_service)
                 )
+            elif section and value.strip().startswith("["):
+                # Flow style: ports: ["8080:80"] / environment: [KEY=val]
+                for item in re.findall(r"[^,\[\]]+", value):
+                    item = _strip_quotes(item)
+                    if section == "ports" and _port_is_exposed(item):
+                        flag_port()
+                    elif section == "environment":
+                        check_secret(item)
+                section = None
             continue
 
-        # Nested lines: list items under ports/environment, or
-        # mapping-style environment entries.
-        item = line[2:].strip() if line.startswith("- ") else line
-        if section == "ports" and line.startswith("-"):
-            if _port_is_exposed(item):
-                findings.append(
-                    ("WARN", "CG004",
-                     "service '%s' exposes a port on all interfaces"
-                     % current_service)
-                )
+        # Nested lines: list items under ports/environment, mapping-style
+        # environment entries, or long-syntax port fields.
+        if section == "ports":
+            if line.startswith("-"):
+                flush_long_port()
+                item = line[1:].strip()
+                if not item:
+                    long_port = {}
+                elif ":" in item and not item[0].isdigit() and item.split(":", 1)[0].strip() in (
+                        "target", "published", "host_ip", "protocol", "mode", "app_protocol", "name"):
+                    k, _, v = item.partition(":")
+                    long_port = {k.strip(): v.strip()}
+                elif _port_is_exposed(item):
+                    flag_port()
+            elif long_port is not None and ":" in line:
+                k, _, v = line.partition(":")
+                long_port[k.strip()] = v.strip()
         elif section == "environment":
-            if "=" in item:
-                key, _, value = item.partition("=")
-            else:
-                key, _, value = item.partition(":")
-            if SECRET_KEY.search(key.strip()) and _secret_value_is_hardcoded(value):
-                findings.append(
-                    ("HIGH", "CG006",
-                     "service '%s' may hardcode secret '%s'; use ${VAR}"
-                     % (current_service, key.strip()))
-                )
+            item = line[2:].strip() if line.startswith("- ") else line
+            check_secret(item)
 
     close_service()
     return findings
-
 
 def main(argv):
     if len(argv) != 2:
