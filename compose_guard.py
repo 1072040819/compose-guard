@@ -75,7 +75,49 @@ def _port_is_exposed(spec):
 
 def _secret_value_is_hardcoded(value):
     value = _strip_quotes(value.split("#")[0])
-    return bool(value) and not value.startswith("${")
+    if not value:
+        return False
+    if value.startswith("${"):
+        # ${VAR} / ${VAR:?err} reference the environment, but a literal
+        # fallback (${VAR:-abc123} / ${VAR:=abc123}) is a hardcoded
+        # secret whenever the variable is unset.
+        match = re.match(r"^\$\{[^}:]*:[-=](.+)\}$", value)
+        return bool(match) and not match.group(1).startswith("$")
+    return True
+
+
+def _split_flow(value):
+    """Split a flow-style value's items on top-level commas.
+
+    Commas/braces inside ${VAR} references or quotes do not split, so
+    environment: {API_KEY: ${API_KEY}, MODE: prod} stays two items.
+    """
+    value = value.strip()
+    if len(value) >= 2 and value[0] in "[{" and value[-1] in "]}":
+        value = value[1:-1]
+    items, buf, depth, quote = [], [], 0, None
+    for ch in value:
+        if quote:
+            buf.append(ch)
+            if ch == quote:
+                quote = None
+        elif ch in "\"'":
+            quote = ch
+            buf.append(ch)
+        elif ch == "{":
+            depth += 1
+            buf.append(ch)
+        elif ch == "}":
+            depth = max(0, depth - 1)
+            buf.append(ch)
+        elif ch == "," and depth == 0:
+            items.append("".join(buf))
+            buf = []
+        else:
+            buf.append(ch)
+    if buf:
+        items.append("".join(buf))
+    return [item.strip() for item in items if item.strip()]
 
 
 def analyze_compose(text):
@@ -85,6 +127,9 @@ def analyze_compose(text):
     so a differently indented compose file is checked the same way
     instead of silently passing.
     """
+    # A UTF-8 BOM (common from Windows editors) would otherwise make the
+    # first key unrecognisable and silently skip the whole file.
+    text = text.lstrip("\ufeff")
     findings = []
     in_services = False
     current_service = None
@@ -122,11 +167,12 @@ def analyze_compose(text):
             key, _, value = item.partition("=")
         else:
             key, _, value = item.partition(":")
-        if SECRET_KEY.search(key.strip()) and _secret_value_is_hardcoded(value):
+        key = _strip_quotes(key.strip())
+        if SECRET_KEY.search(key) and _secret_value_is_hardcoded(value):
             findings.append(
                 ("HIGH", "CG006",
                  "service '%s' may hardcode secret '%s'; use ${VAR}"
-                 % (current_service, key.strip()))
+                 % (current_service, key))
             )
 
     for raw in text.splitlines():
@@ -140,7 +186,7 @@ def analyze_compose(text):
             current_service = None
             service_indent = key_indent = None
             section = None
-            key = line.split(":", 1)[0]
+            key = _strip_quotes(line.split(":", 1)[0].strip())
             in_services = key == "services"
             if key == "version":
                 findings.append(
@@ -170,7 +216,7 @@ def analyze_compose(text):
         if indent == key_indent:
             flush_long_port()
             key, _, value = line.partition(":")
-            key = key.strip()
+            key = _strip_quotes(key.strip())
             section = key if key in ("ports", "environment") else None
             if key == "restart":
                 service_has_restart = True
@@ -184,9 +230,10 @@ def analyze_compose(text):
                     ("HIGH", "CG003",
                      "service '%s' runs privileged" % current_service)
                 )
-            elif section and value.strip().startswith("["):
+            elif section and value.strip()[:1] in ("[", "{"):
                 # Flow style: ports: ["8080:80"] / environment: [KEY=val]
-                for item in re.findall(r"[^,\[\]]+", value):
+                # or mapping style: environment: {KEY: val}
+                for item in _split_flow(value):
                     item = _strip_quotes(item)
                     if section == "ports" and _port_is_exposed(item):
                         flag_port()
