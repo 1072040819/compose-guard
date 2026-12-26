@@ -120,6 +120,114 @@ def _split_flow(value):
     return [item.strip() for item in items if item.strip()]
 
 
+def _expand_anchors(text):
+    """Resolve YAML anchors, aliases and merge keys before checking.
+
+    Without this, everything inherited through `<<: *common` (the usual
+    x-common pattern) is invisible: an unpinned image, privileged: true
+    or a hardcoded secret defined once in the anchor and merged into
+    every service reports clean. Explicit keys in a service override
+    merged ones, per YAML merge semantics, so an overridden bad value
+    does not false-positive.
+    """
+    lines = text.splitlines()
+    block_anchors = {}   # name -> (step, [(rel_indent, content), ...])
+    scalar_anchors = {}  # name -> value
+
+    def indent_of(raw):
+        return len(raw) - len(raw.lstrip(" "))
+
+    for i, raw in enumerate(lines):
+        if not raw.strip() or raw.lstrip().startswith("#"):
+            continue
+        line = _strip_comment(raw.strip())
+        match = re.match(r"^(?:-\s+)?[^:]+:\s*&([\w-]+)\s*(.*)$", line)
+        if not match:
+            match = re.match(r"^-\s+&([\w-]+)\s+(.+)$", line)
+            if match:
+                scalar_anchors[match.group(1)] = match.group(2).strip()
+            continue
+        name, rest = match.group(1), match.group(2).strip()
+        if rest:
+            scalar_anchors[name] = rest
+            continue
+        base = indent_of(raw)
+        block = []
+        for nxt in lines[i + 1:]:
+            if not nxt.strip() or nxt.lstrip().startswith("#"):
+                continue
+            if indent_of(nxt) <= base:
+                break
+            block.append((indent_of(nxt) - base,
+                          _strip_comment(nxt.strip())))
+        if block:
+            step = min(rel for rel, _ in block)
+            block_anchors[name] = (
+                step, [(rel - step, content) for rel, content in block])
+
+    def explicit_keys(idx, indent):
+        keys = set()
+        for step in (-1, 1):
+            j = idx + step
+            while 0 <= j < len(lines):
+                raw = lines[j]
+                if raw.strip() and not raw.lstrip().startswith("#"):
+                    if indent_of(raw) < indent:
+                        break
+                    if indent_of(raw) == indent:
+                        key = _strip_comment(raw.strip()).split(":", 1)[0]
+                        keys.add(_strip_quotes(key.strip()))
+                j += step
+        return keys
+
+    out = []
+    for i, raw in enumerate(lines):
+        if not raw.strip() or raw.lstrip().startswith("#"):
+            out.append(raw)
+            continue
+        indent = indent_of(raw)
+        line = _strip_comment(raw.strip())
+
+        merge = re.match(r"^<<:\s*(.+)$", line)
+        if merge:
+            names = re.findall(r"\*([\w-]+)", merge.group(1))
+            taken = explicit_keys(i, indent)
+            for name in names:
+                if name not in block_anchors:
+                    continue
+                _, block = block_anchors[name]
+                include = False
+                for rel, content in block:
+                    if rel == 0:
+                        key = _strip_quotes(content.split(":", 1)[0].strip())
+                        include = key not in taken
+                        if include:
+                            taken.add(key)
+                    if include:
+                        out.append(" " * (indent + rel) + content)
+            continue
+
+        alias_block = re.match(r"^([^:]+):\s*\*([\w-]+)\s*$", line)
+        if alias_block and alias_block.group(2) in block_anchors:
+            step, block = block_anchors[alias_block.group(2)]
+            out.append(" " * indent + alias_block.group(1).strip() + ":")
+            for rel, content in block:
+                out.append(" " * (indent + step + rel) + content)
+            continue
+
+        # Strip the anchor token itself, keep the anchored value/block.
+        line = re.sub(r"(:\s*)&[\w-]+(\s+|$)", r"\1", line)
+        line = re.sub(r"^(-\s+)&[\w-]+\s+", r"\1", line)
+        # Resolve scalar aliases: image: *img / - *port / {KEY: *val}
+        def _alias(m):
+            return m.group(1) + scalar_anchors.get(m.group(2), m.group(0)[len(m.group(1)):])
+        line = re.sub(r"([:\[\{,]\s*)\*([\w-]+)(?=[,\]\}]|$)",
+                      _alias, line)
+        line = re.sub(r"^(-\s+)\*([\w-]+)$", _alias, line)
+        out.append(" " * indent + line)
+    return "\n".join(out)
+
+
 def analyze_compose(text):
     """Return a list of (severity, code, message) findings.
 
@@ -129,7 +237,7 @@ def analyze_compose(text):
     """
     # A UTF-8 BOM (common from Windows editors) would otherwise make the
     # first key unrecognisable and silently skip the whole file.
-    text = text.lstrip("\ufeff")
+    text = _expand_anchors(text.lstrip("\ufeff"))
     findings = []
     in_services = False
     current_service = None
